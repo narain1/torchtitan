@@ -6,6 +6,8 @@ on:
     paths-ignore:
       - 'torchtitan/experiments/**'
   pull_request:
+    # Drafts skip these jobs (set-matrix.yaml), so also run them when a draft is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - 'torchtitan/experiments/**'
 
@@ -13,11 +15,20 @@ concurrency:
   group: unit-test${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}
   cancel-in-progress: true
 
+permissions:
+  id-token: write
+  contents: read
+
 jobs:
+  set-matrix:
+    uses: ./.github/workflows/set-matrix.yaml
+
   build-test:
-    uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
+    needs: set-matrix
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     with:
-      docker-image: torchtitan-ubuntu-20.04-clang12
+      runner: mt-l-x86iavx512-8-64
+      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/torchtitan/torchtitan-ubuntu-22.04-clang12:${{ needs.set-matrix.outputs.docker-hash }}
       repository: pytorch/torchtitan
       script: |
         set -eux
@@ -28,8 +39,27 @@ jobs:
 
         pip config --user set global.progress_bar off
 
-        pip install --force-reinstall --pre torch --index-url https://download.pytorch.org/whl/nightly/cpu
+        pip install --force-reinstall --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cpu
 
-        USE_CPP=0 python -m pip install --pre torchao --index-url https://download.pytorch.org/whl/nightly/cpu
+        USE_CPP=0 python -m pip install --pre -r .github/requirements-torchao.txt --index-url https://download.pytorch.org/whl/nightly/cpu
 
-        pytest tests/unit_tests --cov=. --cov-report=xml --durations=20 -vv
+        # Write coverage data/report to /tmp (world-writable): the mounted workspace and
+        # RUNNER_TEMP are owned by the host uid, which the container user (ci-user) can't write.
+        export COVERAGE_FILE=/tmp/.coverage
+
+        # The shared HF cache is read-only and lacks this tokenizer. Fetch only its
+        # tokenizer files (no model weights) into /tmp for the same reason as above.
+        MUSE_GLIMMER_TOKENIZER="$(python -c '
+        from huggingface_hub import snapshot_download
+
+        print(
+            snapshot_download(
+                "meta-models/Muse-Glimmer-30B",
+                cache_dir="/tmp/hf-tokenizer-cache",
+                allow_patterns=["config.json", "tokenizer*.json", "chat_template.jinja"],
+            )
+        )
+        ')"
+        export MUSE_GLIMMER_TOKENIZER
+
+        pytest tests/unit_tests/cpu --cov=. --cov-report=xml:/tmp/coverage.xml --durations=20 -vv -rs

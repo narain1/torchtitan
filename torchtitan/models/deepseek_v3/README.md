@@ -17,25 +17,43 @@ python scripts/download_hf_assets.py --repo_id deepseek-ai/deepseek-moe-16b-base
 
 ```bash
 # Quick debug run with small model
-CONFIG_FILE="./torchtitan/models/deepseek_v3/train_configs/debug_model.toml" ./run_train.sh
+MODULE=torchtitan_recipes.tests.models.deepseek_v3 CONFIG=deepseek_v3_debugmodel ./run_train.sh
 ```
 
 ```bash
 # 16B parameter model: adapted from older 16B parameter model from https://huggingface.co/deepseek-ai/deepseek-moe-16b-base
-CONFIG_FILE="./torchtitan/models/deepseek_v3/train_configs/deepseek_v3_16b.toml" ./run_train.sh
+MODULE=torchtitan_recipes.tests.models.deepseek_v3 CONFIG=deepseek_v3_16b ./run_train.sh
 ```
 
 ```bash
 # 671B parameter model
-CONFIG_FILE="./torchtitan/models/deepseek_v3/train_configs/deepseek_v3_671b.toml" ./run_train.sh
+MODULE=torchtitan_recipes.models.deepseek_v3 CONFIG=deepseek_v3_671b ./run_train.sh
 ```
 
+### Performance-optimized option
 
-## HuggingFace -> DCP Checkpoint Conversion
+For better performance, DeepSeek-V3 models can opt into fused Triton kernels
+for MLA Q/KV assembly, ComplexRoPE, and SwiGLU. The overrides preserve the
+existing model parameters and checkpoint layout.
 
-We implemented StateDictAdapter to perform HuggingFace safetensor to DCP format conversion. Currently, we only support conversion from HF checkpoints to DCP checkpoints offline (using CPU plain tensor).
+```bash
+MODULE=torchtitan_recipes.models.deepseek_v3 CONFIG=deepseek_v3_671b ./run_train.sh \
+  --override torchtitan_recipes.overrides.fused_mla.fused_mla \
+  --override torchtitan_recipes.overrides.fused_swiglu.fused_swiglu
+```
 
-Run the offline conversion script:
+## Checkpoint conversion
+
+`DeepSeekV3StateDictAdapter` converts between Hugging Face safetensors and DCP offline, on CPU plain tensors. Both directions are supported.
+
+HF to DCP:
 ```bash
 python scripts/checkpoint_conversion/convert_from_hf.py <hf_checkpoints_dir> <dcp_output_dir> --model_name deepseek_v3 --model_flavor 671B
+```
+
+DCP to HF. Pass `--hf_assets_path` for this model. The script default is a Llama assets directory, and the adapter reads `model.safetensors.index.json` from the path you pass:
+```bash
+python scripts/checkpoint_conversion/convert_to_hf.py <dcp_checkpoint_dir> <hf_output_dir> \
+  --model_name deepseek_v3 --model_flavor 671B \
+  --hf_assets_path <hf_assets_dir>
 ```

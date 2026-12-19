@@ -5,24 +5,89 @@
 # LICENSE file in the root directory of this source tree.
 
 import contextlib
-import gc
-import subprocess
-import time
-from dataclasses import dataclass
+import importlib.util
+import logging
+import os
+from collections.abc import Generator
 from types import ModuleType
-from typing import Generator, Optional
 
 import torch
 from torch._utils import _get_available_device_type, _get_device_module
+from torch.nn.attention import (
+    activate_flash_attention_impl,
+    current_flash_attention_impl,
+)
 
-from torchtitan.tools.logging import logger
+from torchtitan.observability.logging import warn_once
+
+logger = logging.getLogger(__name__)
+
+
+def round_up(value: int, multiple: int) -> int:
+    return ((value + multiple - 1) // multiple) * multiple
 
 
 def has_cuda_capability(major: int, minor: int) -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability() >= (
-        major,
-        minor,
+    # torch.version.hip is None excludes ROCm (capability is a tuple on AMD too).
+    return (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability() >= (major, minor)
     )
+
+
+def get_cuda_flash_attention_impl() -> str | None:
+    """Return the FlashAttention implementation for the current CUDA architecture."""
+
+    # ROCm has neither FA3 nor FA4: torch's flash_attn_interface is CUDA-only.
+    # This has to be checked explicitly, because has_cuda_capability() below is
+    # just torch.cuda.get_device_capability() >= (major, minor) and AMD devices
+    # report a capability too -- gfx950 (MI350X) reports (9, 5), which satisfies
+    # the (9, 0) test and would select FA3 on hardware that cannot run it.
+    if torch.version.hip is not None:
+        return None
+
+    # FA4 advertises Hopper support, but as of writing it hangs under
+    # torch.compile there, so Hopper (sm90) stays on FA3.
+    # https://github.com/pytorch/torchtitan/pull/4413
+    if has_cuda_capability(10, 0):
+        impl, module = "FA4", "flash_attn.cute"
+    elif has_cuda_capability(9, 0):
+        impl, module = "FA3", "flash_attn_interface"
+    else:
+        return None
+    try:
+        found = importlib.util.find_spec(module) is not None
+    except ModuleNotFoundError:  # Parent package `flash_attn` missing.
+        found = False
+    if not found:
+        raise ValueError(
+            f"{impl} is required for Varlen attention, but '{module}' is not installed. "
+            f"Install a compatible {impl} wheel or explicitly select another attention backend."
+        )
+    return impl
+
+
+def activate_cuda_flash_attention_impl() -> None:
+    """Route torch's varlen attention to the FlashAttention build for this GPU."""
+    flash_attention_impl = get_cuda_flash_attention_impl()
+    if flash_attention_impl is not None:
+        # activate_flash_attention_impl() will restore internal global state
+        # and re-run register function, so we want to only call it once.
+        if current_flash_attention_impl() != flash_attention_impl:
+            try:
+                activate_flash_attention_impl(flash_attention_impl)
+            except (ImportError, RuntimeError, ValueError) as error:
+                capability = torch.cuda.get_device_capability()
+                raise RuntimeError(
+                    f"{flash_attention_impl} is required on detected SM "
+                    f"{capability[0]}.{capability[1]}, but activation failed."
+                ) from error
+    else:
+        warn_once(
+            logger,
+            "FA3/FA4 not available on this CUDA architecture, falling back to FA2.",
+        )
 
 
 def has_rocm_capability(major: int, minor: int) -> bool:
@@ -42,55 +107,81 @@ def get_device_info() -> tuple[str, ModuleType]:
 device_type, device_module = get_device_info()
 
 
-# used to avoid stragglers in garbage collection
-class GarbageCollection:
-    def __init__(self, gc_freq: int = 1000, debug: bool = False):
-        assert gc_freq > 0, "gc_freq must be a positive integer"
-        self.gc_freq = gc_freq
-        self.debug = debug
-        gc.disable()
-        self.collect("Initial GC collection")
-        if debug:
-            from torch.utils.viz._cycles import warn_tensor_cycles
-
-            if torch.distributed.get_rank() == 0:
-                warn_tensor_cycles()
-
-    def run(self, step_count: int):
-        if self.debug:
-            self.collect(
-                "Force GC to perform collection to obtain debug information",
-                generation=2,
-            )
-            gc.collect()
-        elif step_count > 1 and step_count % self.gc_freq == 0:
-            self.collect("Performing periodic GC collection")
-
-    @staticmethod
-    def collect(reason: str, generation: int = 1):
-        begin = time.monotonic()
-        gc.collect(generation)
-        logger.info("[GC] %s took %.2f seconds", reason, time.monotonic() - begin)
+def flash_attention_accepts_num_splits() -> bool:
+    """Whether the active device's flash attention kernel accepts `num_splits`."""
+    # ROCm reports device_type "cuda" but its _flash_attention_forward rejects
+    # num_splits outright. XPU has no FA2/FA3 kernel that accepts it either.
+    return device_type == "cuda" and torch.version.hip is None
 
 
-# hardcoded BF16 type peak flops for NVIDIA A100, H20, H100, H200, B200 GPU and AMD MI250, MI300X, MI325X, MI355X and Intel PVC
-def get_peak_flops(device_name: str) -> float:
+# Env var each accelerator runtime reads to restrict which devices a process
+# sees. CUDA and ROCm read CUDA_VISIBLE_DEVICES; Level Zero (XPU) reads
+# ZE_AFFINITY_MASK.
+_VISIBLE_DEVICES_ENV_VARS = {
+    "cuda": "CUDA_VISIBLE_DEVICES",
+    "xpu": "ZE_AFFINITY_MASK",
+}
+
+
+def get_visible_devices_env_var() -> str:
+    """Return the env var that masks the accelerators a launched process sees."""
+    if device_type not in _VISIBLE_DEVICES_ENV_VARS:
+        raise ValueError(
+            f"No visible-device mask env var is known for device type "
+            f"{device_type!r}. Supported: {sorted(_VISIBLE_DEVICES_ENV_VARS)}."
+        )
+    return _VISIBLE_DEVICES_ENV_VARS[device_type]
+
+
+def get_local_device() -> torch.device:
+    """Return this process's device under LOCAL_RANK or visible-device launch.
+
+    Launchers normally expose multiple accelerators per process and set
+    LOCAL_RANK to identify which local device the process should use. Some
+    launchers instead mask each process down to a single accelerator with
+    CUDA_VISIBLE_DEVICES or another backend-specific visible-device mask. When
+    exactly one device is visible, target device index 0; otherwise preserve
+    the existing LOCAL_RANK mapping.
+    """
+    local_rank_str = os.environ.get("LOCAL_RANK")
+    if local_rank_str is None:
+        raise ValueError("LOCAL_RANK must be set before selecting a local device.")
     try:
-        # Run the lspci command and capture the output
-        result = subprocess.run(["lspci"], stdout=subprocess.PIPE, text=True)
-        # Filter the output for lines containing both "NVIDIA" and "H100"
-        filtered_lines = [
-            line
-            for line in result.stdout.splitlines()
-            if "NVIDIA" in line and "H100" in line
-        ]
-        # Join all filtered lines into a single string
-        device_name = " ".join(filtered_lines) or device_name
-    except FileNotFoundError as e:
-        logger.warning(f"Error running lspci: {e}, fallback to use device_name")
+        local_rank = int(local_rank_str)
+    except ValueError as e:
+        raise ValueError(
+            "LOCAL_RANK environment variable must be a valid integer, "
+            f"got: {local_rank_str}"
+        ) from e
+    if local_rank < 0:
+        raise ValueError(f"LOCAL_RANK must be non-negative, got: {local_rank}")
+
+    num_devices = None
+    if hasattr(device_module, "device_count"):
+        num_devices = device_module.device_count()
+    device_index = 0 if num_devices == 1 else local_rank
+    if num_devices is not None and num_devices > 1 and device_index >= num_devices:
+        raise ValueError(
+            f"LOCAL_RANK={local_rank} is outside the visible {device_type} "
+            f"device count ({num_devices}). If each process is launched with a "
+            f"single visible {device_type} device, set the visible-device mask "
+            "per process so device_count() returns 1."
+        )
+    return torch.device(device_type, device_index)
+
+
+# hardcoded BF16 type peak flops for NVIDIA A100, H20, H100, H200, B200 GPU,
+# AMD MI250, MI300X, MI325X, MI350X, MI355X, Intel PVC, and AWS Trainium/Inferentia
+def get_peak_flops(device_name: str) -> float | None:
+    """Return the dense BF16 peak FLOPS per device, or None if it is unknown."""
     if "A100" in device_name:
         # data from https://www.nvidia.com/en-us/data-center/a100/
         return 312e12
+    elif "A6000" in device_name:
+        # data from https://www.nvidia.com/content/dam/en-zz/Solutions/design-visualization/
+        # quadro-product-literature/proviz-print-nvidia-rtx-a6000-datasheet-us-nvidia-1454980-r9-web%20(1).pdf
+        # NOTE: 309.7 TFLOPS is with sparsity; dense value is half.
+        return 154.85e12
     elif "H100" in device_name:
         # data from https://www.nvidia.com/en-us/data-center/h100/
         # NOTE: Specifications are one-half lower without sparsity.
@@ -112,9 +203,19 @@ def get_peak_flops(device_name: str) -> float:
         # Ref: https://www.tomshardware.com/news/
         # nvidias-latest-regulation-compliant-gpu-for-china-has-been-delayed-to-early-next-year
         return 148e12
-    elif "B200" in device_name:
-        # data from https://nvdam.widen.net/s/wwnsxrhm2w/blackwell-datasheet-3384703
+    elif "GB200" in device_name or "GB300" in device_name:
+        # Grace Blackwell Superchips (Grace CPU + Blackwell GPU)
+        # BF16 dense per GPU: 2,500 TFLOPS (half of 5,000 TFLOPS with sparsity)
+        # GB200 data from https://www.nvidia.com/en-us/data-center/dgx-gb200
+        # GB300 data from https://www.nvidia.com/en-us/data-center/dgx-gb300
+        return 2.5e15
+    elif "B300" in device_name or "B200" in device_name:
+        # data from https://resources.nvidia.com/en-us-blackwell-architecture
+        # Checked after GB300 to avoid false match on "GB300"
         return 2.25e15
+    elif "MI350X" in device_name:
+        # MI350X data from https://www.amd.com/en/products/accelerators/instinct/mi350/mi350x.html
+        return 2300e12
     elif "MI355X" in device_name:
         # MI355X data from https://www.amd.com/en/products/accelerators/instinct/mi350/mi355x.html
         return 2500e12
@@ -135,67 +236,52 @@ def get_peak_flops(device_name: str) -> float:
         # Standard EU mode (i.e. 448 max compute units): 298.2 TFLOPS (BF16)
         max_comp_units = torch.xpu.get_device_properties("xpu").max_compute_units
         return 512 * max_comp_units * 1300 * 10**6
-    elif "l40s" in device_name:
+    elif "l40s" in device_name.casefold():
         # data from: "https://resources.nvidia.com/en-us-l40s/l40s-datasheet-28413"
         return 362e12
+    elif "neuron" in device_name:
+        # AWS Trainium/Inferentia: query chip type via torch.neuron
+        # TensorEngine BF16 TFLOPS per NeuronCore × default Logical NeuronCore (LNC) count per device
+        neuron_device_name = device_module.get_device_properties().name
+        if neuron_device_name in ("trn1", "trn1n", "inf2"):
+            # NeuronCore-v2 TensorEngine: 90 BF16 TFLOPS/core, LNC=1
+            # https://awsdocs-neuron.readthedocs-hosted.com/en/latest/about-neuron/arch/neuron-hardware/neuron-core-v2.html
+            return 90e12 * 1
+        elif neuron_device_name in ("trn2", "trn2n", "trn2u", "trn3", "trn3u"):
+            # NeuronCore-v3/NeuronCore-v4 TensorEngine: 79 BF16 TFLOPS/core, LNC=2
+            # https://awsdocs-neuron.readthedocs-hosted.com/en/latest/about-neuron/arch/neuron-hardware/neuron-core-v3.html
+            # https://awsdocs-neuron.readthedocs-hosted.com/en/latest/about-neuron/arch/neuron-hardware/neuron-core-v4.html
+            return 79e12 * 2
+        else:
+            logger.warning(
+                f"Unknown neuron device: {neuron_device_name}, fallback to trn2/trn3"
+            )
+            return 79e12 * 2
 
-    else:  # for other GPU types, assume A100
-        logger.warning(f"Peak flops undefined for: {device_name}, fallback to A100")
-        return 312e12
+    elif device_name.startswith("TPU"):
+        # Google Cloud TPU: dense BF16 matrix-engine (MXU) peak, per device.
+        # Source: https://cloud.google.com/tpu/docs/system-architecture-tpu-vm
+        if "v4" in device_name:
+            return 275e12
+        elif "v5e" in device_name:
+            return 197e12
+        elif "v5p" in device_name:
+            return 459e12
+        elif "v6e" in device_name:
+            return 918e12
+        elif "v7" in device_name:
+            # 2307 TFLOPS is the published per-chip figure; v7 exposes each of
+            # its two TensorCores as a separate device, so halve for per-device.
+            return 2307e12 / 2
+        else:
+            logger.warning(
+                f"Peak FLOPS unknown for {device_name}. MFU is not reported."
+            )
+            return None
 
-
-@dataclass(frozen=True)
-class Color:
-    black = "\033[30m"
-    red = "\033[31m"
-    green = "\033[32m"
-    yellow = "\033[33m"
-    blue = "\033[34m"
-    magenta = "\033[35m"
-    cyan = "\033[36m"
-    white = "\033[37m"
-    reset = "\033[39m"
-    orange = "\033[38;2;180;60;0m"
-    turquoise = "\033[38;2;54;234;195m"
-
-
-@dataclass(frozen=True)
-class NoColor:
-    black = ""
-    red = ""
-    green = ""
-    yellow = ""
-    blue = ""
-    magenta = ""
-    cyan = ""
-    white = ""
-    reset = ""
-    orange = ""
-    turquoise = ""
-
-
-assert set(NoColor.__dataclass_fields__.keys()) == set(
-    Color.__dataclass_fields__.keys()
-), "NoColor must have the same fields as Color."
-
-
-def check_if_feature_in_pytorch(
-    feature_name: str,
-    pull_request: str,
-    min_nightly_version: Optional[str] = None,
-) -> None:
-    if "git" in torch.__version__:  # pytorch is built from source
-        # notify users to check if the pull request is included in their pytorch
-        logger.warning(
-            "Detected that the pytorch is built from source. Please make sure the PR "
-            f"({pull_request}) is included in pytorch for correct {feature_name}."
-        )
-    elif min_nightly_version is not None and torch.__version__ < min_nightly_version:
-        logger.warning(
-            f"Detected that the pytorch version {torch.__version__} is older than "
-            f"{min_nightly_version}. Please upgrade a newer version to include the "
-            f"change in ({pull_request}) for correct {feature_name}."
-        )
+    else:
+        logger.warning(f"Peak FLOPS unknown for {device_name}. MFU is not reported.")
+        return None
 
 
 @contextlib.contextmanager
@@ -223,9 +309,3 @@ def set_default_dtype(dtype: torch.dtype) -> Generator[None, None, None]:
         yield
     finally:
         torch.set_default_dtype(old_dtype)
-
-
-def _round_up(x: int, y: int) -> int:
-    """Round up x to the nearest multiple of y."""
-    x_ceil_div_y = (x + y - 1) // y
-    return x_ceil_div_y * y

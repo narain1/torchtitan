@@ -9,10 +9,16 @@ from pathlib import Path
 
 import torch
 import torch.distributed.checkpoint as dcp
-import torchtitan.protocols.train_spec as train_spec_module
 from torch.distributed.checkpoint import HuggingFaceStorageWriter
-from torchtitan.components.checkpoint import ModelWrapper
+from torchtitan.components.checkpointer import export_state_dict, ModelWrapper
 from torchtitan.config import TORCH_DTYPE_MAP
+
+if __package__:
+    from scripts.checkpoint_conversion.utils import build_model_config_for_conversion
+else:
+    from utils import (  # pyrefly: ignore [missing-import]
+        build_model_config_for_conversion,
+    )
 
 
 @torch.inference_mode()
@@ -25,27 +31,30 @@ def convert_to_hf(
     export_dtype,
 ):
     # load model and model args so that we can get the state dict shape
-    train_spec = train_spec_module.get_train_spec(model_name)
-    model_args = train_spec.model_args[model_flavor]
+    model_config = build_model_config_for_conversion(model_name, model_flavor)
 
     with torch.device("cpu"):
-        model = train_spec.model_cls(model_args)
+        model = model_config.build()
+    adapter_cls = type(model).state_dict_adapter_cls
     model = ModelWrapper(model)
 
-    # pyrefly: ignore[bad-instantiation, not-callable]
-    sd_adapter = train_spec.state_dict_adapter(model_args, hf_assets_path)
-    assert (
-        sd_adapter is not None
-    ), "trying to convert checkpoint from DCP to HF safetensors format, but sd_adapter is not provided."
+    assert adapter_cls is not None, (
+        "trying to convert checkpoint from DCP to HF safetensors format, "
+        "but the model has no state dict adapter."
+    )
+    sd_adapter = adapter_cls(model_config, hf_assets_path)
 
     # allocate state dict memory with empty weights to load checkpoint
-    state_dict = model._get_state_dict()
+    state_dict = model.snapshot_state_dict()
     dcp.load(
         state_dict,
         checkpoint_id=input_dir,
     )
 
-    # convert state dict tt->hf
+    # apply export dtype, then convert state dict tt->hf
+    state_dict = export_state_dict(
+        state_dict, dtype=TORCH_DTYPE_MAP[export_dtype], model_parts=model.model
+    )
     hf_state_dict = sd_adapter.to_hf(state_dict)
 
     storage_writer = HuggingFaceStorageWriter(
@@ -55,11 +64,6 @@ def convert_to_hf(
         enable_consolidation=True,
         thread_count_consolidation=5,
     )
-
-    # map and apply export dtype if needed
-    target_dtype = TORCH_DTYPE_MAP[export_dtype]
-    if target_dtype != torch.float32:
-        hf_state_dict = {k: v.to(target_dtype) for k, v in hf_state_dict.items()}
 
     dcp.save(
         hf_state_dict,

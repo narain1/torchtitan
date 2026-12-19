@@ -9,7 +9,7 @@ dist/*
 .vs
 
 # data
-data
+/data/
 out
 wandb
 
@@ -18,7 +18,6 @@ torchtitan/datasets/**/*.model
 # hf assets
 assets/hf/*
 assets/tokenizer/*
-torchtitan/experiments/flux/assets/*
 
 # temp files
 *.log
@@ -43,5 +42,12 @@ Sessionx.vim
 # env files
 .env
 
-# Vibe coding
-.claude
+# Claude Code local configuration
+CLAUDE.local.md
+/test_*.py
+/debug_*.py
+CLAUDE_CONTEXT/
+/.claude/settings.local.json
+
+# Lychee (link checker) cache
+.lycheecache

@@ -5,9 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from fnmatch import fnmatch
-from typing import Optional
 
-from requests.exceptions import HTTPError
 from tqdm import tqdm
 
 
@@ -16,8 +14,8 @@ def download_hf_assets(
     local_dir: str,
     asset_types: str | list[str],
     download_all: bool = False,
-    hf_token: Optional[str] = None,
-    additional_patterns: Optional[list] = None,
+    hf_token: str | None = None,
+    additional_patterns: list | None = None,
 ) -> None:
     """
     Download relevant files from HuggingFace Hub repository.
@@ -34,6 +32,7 @@ def download_hf_assets(
         - vocab.json - JSON vocabulary files
         - merges.txt - BPE merge rules (GPT-2, RoBERTa style)
         - special_tokens_map.json - Special token mappings
+        - chat_template.jinja - Chat template stored outside tokenizer_config.json
     - safetensors
         - *.safetensors - Modern Huggingface model weights format for fast loading
         - model.safetensors.index.json - Contains mapping from hf fqn to file name
@@ -51,12 +50,19 @@ def download_hf_assets(
         hf_token (Optional[str]): HuggingFace API token for accessing private repositories.
                                  Required for gated models like Llama.
         additional_patterns (Optional[list]): Additional file patterns to search for and download
-                                          from the HuggingFace Hub repository.
+                                          from the HuggingFace Hub repository. A pattern
+                                          with "/" is matched against the path from the
+                                          repository root (e.g. "original/*.pth").
         download_all (bool): If True, download all files from the repository
     """
     import os
 
     from huggingface_hub import hf_hub_download, list_repo_files
+    from huggingface_hub.errors import (
+        EntryNotFoundError,
+        HfHubHTTPError,
+        LocalEntryNotFoundError,
+    )
 
     # Extract model name from repo_id (part after "/")
     if "/" not in repo_id:
@@ -75,14 +81,16 @@ def download_hf_assets(
             "vocab.json",
             "merges.txt",
             "special_tokens_map.json",
+            "chat_template.jinja",
         ],
         "safetensors": ["*.safetensors", "*model.safetensors.index.json"],
         "index": ["*model.safetensors.index.json"],
         "config": ["config.json", "generation_config.json"],
     }
 
-    if isinstance(asset_types, str):
-        asset_types = [asset_types]
+    # Copy so that appending "additional_patterns" below never mutates the
+    # caller's list; a reused list would otherwise fail the next call.
+    asset_types = [asset_types] if isinstance(asset_types, str) else list(asset_types)
 
     if download_all:
         print("Downloading all files from repository...")
@@ -94,11 +102,11 @@ def download_hf_assets(
                 total_patterns.extend(ASSET_PATTERNS[asset_type])
             else:
                 raise ValueError(
-                    "Unknown asset type {}. Available uses: --asset {} \n".format(
-                        asset_type, " ".join(ASSET_PATTERNS.keys())
-                    ),
-                    "Or specify exact patterns to download. Example: --additional_patterns '*.safetensors' README.md '*.json' \n",
-                    "Or use --all to download all files",
+                    f"Unknown asset type {asset_type}. Available uses: --assets "
+                    f"{' '.join(ASSET_PATTERNS.keys())}\n"
+                    "Or specify exact patterns to download. Example: "
+                    "--additional_patterns '*.safetensors' README.md '*.json'\n"
+                    "Or use --all to download all files"
                 )
 
         # Add additional patterns if provided
@@ -108,17 +116,24 @@ def download_hf_assets(
             ASSET_PATTERNS["additional_patterns"] = additional_patterns
 
         def should_download(patterns: list[str], filename: str) -> bool:
-            """Check if a file matches a pattern to be downloaded."""
-            basename = os.path.basename(filename)
+            """Check if a file matches a pattern to be downloaded.
+
+            A pattern without "/" matches the file name in any folder. A pattern
+            with "/" matches the path from the repository root, e.g.
+            "original/params.json" or "original/*.pth".
+            """
+            path = filename.lower()
+            basename = os.path.basename(path)
             for pattern in patterns:
                 pattern_lower = pattern.lower()
+                name = path if "/" in pattern_lower else basename
 
                 # Exact name match
-                if basename == pattern_lower:
+                if name == pattern_lower:
                     return True
                 # Do wildcard match if wildcards are in pattern
                 if "*" in pattern_lower or "?" in pattern_lower:
-                    if fnmatch(basename, pattern_lower):
+                    if fnmatch(name, pattern_lower):
                         return True
             return False
 
@@ -152,11 +167,10 @@ def download_hf_assets(
                 print(f"Available files: {available_files[:10]}...")
                 return
 
-        except HTTPError as e:
-            if e.response and e.response.status_code == 401:
-                print(
-                    "You need to pass a valid `--hf_token=...` to download private checkpoints."
-                )
+        except HfHubHTTPError as e:
+            print(
+                "You need to pass a valid `--hf_token=...` to download private checkpoints."
+            )
             raise e
 
     print(f"Found {len(files_found)} files:")
@@ -182,14 +196,16 @@ def download_hf_assets(
                 downloaded_files.append(filename)
                 pbar.update(1)
 
-            except HTTPError as e:
-                if e.response and e.response.status_code == 404:
-                    print(f"File {filename} not found, skipping...")
-                    missed_files.append(filename)
-                    pbar.update(1)
-                    continue
-                else:
+            except EntryNotFoundError as e:
+                if isinstance(e, LocalEntryNotFoundError):
+                    # LocalEntry is subclass of Entry, but after successful
+                    # list_repo_files it indicates gated/private (hub>=1.0
+                    # wraps 403 as cause), not a true 404.
                     raise e
+                print(f"File {filename} not found, skipping...")
+                missed_files.append(filename)
+                pbar.update(1)
+                continue
 
     if downloaded_files:
         print(
@@ -236,7 +252,8 @@ if __name__ == "__main__":
         type=str,
         nargs="+",
         default=[],
-        help="Additional file patterns to search for and download from the HuggingFace Hub repository",
+        help="Additional file patterns to search for and download from the HuggingFace Hub repository. "
+        "A pattern with '/' is matched against the path from the repository root, e.g. 'original/*.pth'",
     )
 
     parser.add_argument(

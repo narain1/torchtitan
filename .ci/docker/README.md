@@ -18,5 +18,15 @@ It also uses the same directory structure as PyTorch.
 ./build.sh "${IMAGE_NAME}" "${DOCKER_BUILD_PARAMETERS}"
 
 # Build a specific image
-./build.sh torchtitan-ubuntu-20.04-clang12 -t myimage:latest
+./build.sh torchtitan-ubuntu-22.04-clang12 -t myimage:latest
+
+# Build the CUDA image with RL runtime dependencies (Monarch and observability)
+./build.sh torchtitan-ubuntu-22.04-clang12:rl -t my-rl-image:latest
 ```
+
+CI publishes the RL variant to the existing CUDA ECR repository with an
+`rl-<docker-hash>` tag so it does not replace the standard CUDA image.
+The RL unit and integration test workflows install torch, torchvision, and vLLM
+together from the CUDA nightly index, then install TorchStore without dependencies.
+The optional Verifiers example is installed only by RL unit tests, last, with the
+installed nightlies as constraints, so Verifiers moves only its own pins (e.g. MCP 2.x).
